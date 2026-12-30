@@ -180,12 +180,18 @@ class AnalyzerClient:
             raise AnalyzerError(f"{path}: {error}") from error
 
     def recent(
-        self, *, stop_at: str | None = None, max_samples: int | None = None
+        self,
+        *,
+        stop_at: str | None = None,
+        max_samples: int | None = None,
+        before: str | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Finished public jobs, newest first, until `stop_at` is reached.
 
         The feed is ordered by `finished_at` descending, so a run stops at the
         last run's high water mark instead of reading the whole corpus again.
+        `before` skips everything that finished at or after it, which is how a
+        backfill walks the older corpus in bounded chunks.
         """
         seen = 0
         offset = 0
@@ -202,6 +208,8 @@ class AnalyzerClient:
                 finished = _text(item.get("finished_at")) or _text(item.get("submitted_at"))
                 if stop_at and finished and finished <= stop_at:
                     return
+                if before and (not finished or finished >= before):
+                    continue
                 yield item
                 seen += 1
                 if max_samples is not None and seen >= max_samples:
@@ -286,6 +294,7 @@ def collect_samples(
     *,
     stop_at: str | None = None,
     max_samples: int | None = None,
+    before: str | None = None,
 ) -> list[SampleAnalysis]:
     """Read new samples and their indicators.
 
@@ -295,7 +304,7 @@ def collect_samples(
     recorded on the client so the caller can report it.
     """
     samples: list[SampleAnalysis] = []
-    for item in client.recent(stop_at=stop_at, max_samples=max_samples):
+    for item in client.recent(stop_at=stop_at, max_samples=max_samples, before=before):
         sha256 = _text(item.get("sha256"))
         job_id = _text(item.get("job_id"))
         if not sha256 or not job_id:
@@ -384,6 +393,30 @@ def _insert_batches(rows: Sequence[Sequence[Any]], table: str, columns: str) -> 
     return lines
 
 
+def _replace_batches(sha256s: Sequence[str], table: str) -> list[str]:
+    """Drop what D1 holds for these samples, so the insert that follows is the whole set.
+
+    The analyser's indicators for a sample can shrink -- its false-positive guards
+    get stricter and its cleanup removes what they now reject. An upsert alone
+    would keep the rejected values in D1 forever. Only samples whose indicators
+    were actually read reach here (`collect_samples` skips one whose read failed),
+    so a failed fetch cannot empty a sample.
+    """
+    lines: list[str] = []
+    for start in range(0, len(sha256s), BATCH_ROWS):
+        chunk = sha256s[start : start + BATCH_ROWS]
+        lines.append(
+            f"DELETE FROM {table} WHERE sha256 IN ({', '.join(_sql_literal(s) for s in chunk)});"
+        )
+    return lines
+
+
+def oldest_of(samples: Sequence[SampleAnalysis]) -> str | None:
+    """The oldest `finished_at` read: where the next backfill chunk starts."""
+    stamps = [s.finished_at for s in samples if s.finished_at]
+    return min(stamps) if stamps else None
+
+
 def high_water_of(samples: Sequence[SampleAnalysis], previous: str | None = None) -> str | None:
     """The newest `finished_at` consumed, so the next run reads only what is new."""
     stamps = [s.finished_at for s in samples if s.finished_at]
@@ -398,13 +431,17 @@ def render_sql(
     exported_at: str | None = None,
     high_water: str | None = None,
     analyzer: str = REPORT_URL_TEMPLATE.split("/s/")[0],
+    write_state: bool = True,
 ) -> str:
     """Statements only, no transaction: D1 runs a file as one batch.
 
-    Every write is an upsert keyed on the sample, so re-running an export that
-    already landed changes nothing. `sample_state` is written last and in the
-    same batch, so the freshness the service reports cannot describe a push that
-    failed.
+    Every write is keyed on the sample, so re-running an export that already
+    landed changes nothing: the analysis row is upserted, and the sample's
+    indicators are replaced as a set (see `_replace_batches`), which is how a
+    value the analyser has since dropped leaves D1. `sample_state` is written
+    last and in the same batch, so the freshness the service reports cannot
+    describe a push that failed. A backfill passes `write_state=False`: it reads
+    older samples, and its high water would drag the hourly run's mark back.
     """
     stamp = exported_at or datetime.now(timezone.utc).isoformat()
     analysis_rows = [
@@ -446,7 +483,10 @@ def render_sql(
         f"{len(indicator_rows)} indicator(s); no file contents.",
     ]
     lines.extend(_insert_batches(analysis_rows, "sample_analysis", SAMPLE_ANALYSIS_COLUMNS))
+    lines.extend(_replace_batches([s.sha256 for s in samples], "sample_indicators"))
     lines.extend(_insert_batches(indicator_rows, "sample_indicators", SAMPLE_INDICATOR_COLUMNS))
+    if not write_state:
+        return "\n".join(lines) + "\n"
     lines.append(
         "INSERT OR REPLACE INTO sample_state "
         "(id, exported_at, high_water, added_samples, added_indicators, analyzer) VALUES"

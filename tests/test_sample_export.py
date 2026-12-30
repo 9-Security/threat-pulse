@@ -1,11 +1,15 @@
 import json
+import sqlite3
+from pathlib import Path
 
 import httpx
 
 from soc_news_parser.sample_export import (
     AnalyzerClient,
+    AnalyzerError,
     collect_samples,
     high_water_of,
+    oldest_of,
     render_sql,
 )
 
@@ -215,7 +219,11 @@ def test_the_sql_is_upserts_and_carries_the_freshness_in_the_same_batch() -> Non
     assert "INSERT OR REPLACE INTO sample_analysis" in sql
     assert "INSERT OR REPLACE INTO sample_indicators" in sql
     assert "INSERT OR REPLACE INTO sample_state" in sql
-    assert "DELETE" not in sql, "a re-run must not empty a table it then fails to fill"
+    deletes = [line for line in sql.splitlines() if line.startswith("DELETE")]
+    assert deletes == [
+        f"DELETE FROM sample_indicators WHERE sha256 IN ('{'a' * 64}', '{'b' * 64}');"
+    ], "only the samples just read are replaced; a table is never emptied"
+    assert sql.index("DELETE") < sql.index("INSERT OR REPLACE INTO sample_indicators")
     assert sql.index("sample_state") > sql.index("sample_indicators"), "freshness is written last"
     assert "'2026-09-29T08:04:00+00:00'" in sql
     assert json.dumps(["T1056.001", "T1071.001"]).replace('"', '"') in sql or "T1056.001" in sql
@@ -242,3 +250,53 @@ def test_a_quote_in_a_value_cannot_break_the_batch() -> None:
         indicators=(nasty,),
     )
     assert "O''Brien" in render_sql([sample])
+
+
+SCHEMA = Path(__file__).resolve().parents[1] / "deploy" / "d1" / "schema.sql"
+
+
+def test_a_value_the_analyser_dropped_leaves_d1_on_the_next_export() -> None:
+    """The analyser's guards get stricter and its cleanup removes old false positives.
+
+    An upsert alone would keep those values in D1 for good; re-exporting a sample
+    must leave exactly what the analyser now reports for it, and nothing else.
+    """
+    from dataclasses import replace
+
+    with analyzer_client() as analyzer:
+        samples = collect_samples(analyzer)
+    db = sqlite3.connect(":memory:")
+    db.executescript(SCHEMA.read_text(encoding="utf-8"))
+    db.executescript(render_sql(samples))
+
+    first = next(s for s in samples if s.sha256.startswith("a"))
+    kept = tuple(i for i in first.indicators if i.indicator_type != "mutex")
+    db.executescript(render_sql([replace(first, indicators=kept)]))
+
+    rows = set(db.execute("SELECT indicator_type, value FROM sample_indicators WHERE sha256 = ?", (first.sha256,)))
+    assert rows == {(i.indicator_type, i.value) for i in kept}
+    assert ("mutex", "Global\\\\AgentTeslaMutex") not in rows
+
+    # A failed read never reaches render_sql, so it cannot empty a sample.
+    def unreadable(job_id: str) -> list[dict]:
+        raise AnalyzerError(f"{job_id}: down")
+
+    with analyzer_client() as analyzer:
+        analyzer.indicators_of = unreadable  # type: ignore[method-assign]
+        assert collect_samples(analyzer) == [], "a sample whose indicators failed is skipped"
+
+
+def test_a_backfill_reads_older_samples_and_leaves_the_watermark_alone() -> None:
+    """Re-reading the old corpus must not drag the hourly run's high water back."""
+    with analyzer_client() as analyzer:
+        older = collect_samples(analyzer, before="2026-09-29T08:04:00+00:00")
+
+    assert [s.sha256[:1] for s in older] == ["b"], "only samples that finished before the mark"
+    assert oldest_of(older) == "2026-09-28T08:04:00+00:00", "where the next chunk starts"
+    sql = render_sql(older, write_state=False)
+    assert "sample_state" not in sql
+    assert f"DELETE FROM sample_indicators WHERE sha256 IN ('{'b' * 64}');" in sql
+
+    with analyzer_client() as analyzer:
+        assert collect_samples(analyzer, before="2026-09-28T08:04:00+00:00") == []
+    assert oldest_of([]) is None
