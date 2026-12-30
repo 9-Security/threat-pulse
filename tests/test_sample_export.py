@@ -403,3 +403,40 @@ def test_an_iocs_answer_of_the_wrong_shape_skips_the_sample() -> None:
 
     assert samples == []
     assert len(failures) == 2 and all("expected a list" in note for note in failures)
+
+
+def test_the_cursor_counts_feed_rows_and_only_an_empty_page_ends_the_feed() -> None:
+    """A run keeps one job per file, so exported samples can stop short of rows consumed."""
+    with analyzer_client() as analyzer:
+        samples = collect_samples(analyzer, max_samples=1)
+        assert len(samples) == 1 and not analyzer.exhausted, "a capped run did not reach the end"
+        assert analyzer.oldest_consumed == "2026-09-29T08:04:00+00:00"
+    with analyzer_client() as analyzer:
+        collect_samples(analyzer)
+        assert analyzer.exhausted, "the empty second page is the end of the feed"
+        assert analyzer.oldest_consumed == "2026-09-28T08:04:00+00:00"
+
+
+def test_a_feed_page_of_the_wrong_shape_is_an_error_not_the_end() -> None:
+    import pytest
+
+    with analyzer_client() as analyzer:
+        analyzer._get = lambda path, params=None: {"items": None}  # type: ignore[method-assign]
+        with pytest.raises(AnalyzerError, match="expected a list"):
+            collect_samples(analyzer)
+
+
+def test_every_statement_stays_under_the_d1_size_limit() -> None:
+    """200 rows of long values plus the guard used to pass 100,000 bytes."""
+    from soc_news_parser.sample_export import MAX_STATEMENT_BYTES
+
+    samples = [
+        _analysis(f"{n:064x}", "2026-12-01T00:00:00Z", "malicious", "x" * 330 + f"{n}.example")
+        for n in range(200)
+    ] + [_analysis("f" * 64, "2026-12-01T00:00:00Z", "malicious", *(f"{'u' * 4000}{n}.example" for n in range(60)))]
+    sql = render_sql(samples)
+    statements = [s for s in sql.split(";\n") if s.strip()]
+    assert max(len(s.encode("utf-8")) for s in statements) < MAX_STATEMENT_BYTES
+    db = _d1()
+    db.executescript(sql)
+    assert db.execute("SELECT count(*) FROM sample_indicators").fetchone() == (260,)

@@ -156,6 +156,12 @@ class AnalyzerClient:
         self._sleep = sleep
         self._last_call = 0.0
         self.failures: list[str] = []
+        # Where the last `recent` walk got to, in feed rows rather than exported
+        # samples: a run keeps one job per file, so the samples it exports can
+        # stop short of the rows it consumed. A backfill continues from
+        # `oldest_consumed` and is done only when `exhausted` says the feed ended.
+        self.oldest_consumed: str | None = None
+        self.exhausted = False
 
     def close(self) -> None:
         self.client.close()
@@ -195,12 +201,19 @@ class AnalyzerClient:
         """
         seen = 0
         offset = 0
+        self.oldest_consumed = None
+        self.exhausted = False
         while True:
             payload = self._get(
                 "/api/feed/recent", {"limit": self.page_size, "offset": offset}
             )
             items = payload.get("items") if isinstance(payload, dict) else payload
-            if not isinstance(items, list) or not items:
+            # Only a real empty list is the end of the feed; any other shape would
+            # read as "nothing left" and end a backfill early.
+            if not isinstance(items, list):
+                raise AnalyzerError("/api/feed/recent: expected a list of items")
+            if not items:
+                self.exhausted = True
                 return
             for item in items:
                 if not isinstance(item, dict) or not _text(item.get("sha256")):
@@ -212,6 +225,8 @@ class AnalyzerClient:
                 # read again rather than skipped; a re-read changes nothing.
                 if before and (not finished or finished > before):
                     continue
+                if finished and (self.oldest_consumed is None or finished < self.oldest_consumed):
+                    self.oldest_consumed = finished
                 yield item
                 seen += 1
                 if max_samples is not None and seen >= max_samples:
@@ -229,6 +244,8 @@ class AnalyzerClient:
         return payload if isinstance(payload, dict) else {}
 
     def indicators_of(self, job_id: str) -> list[dict[str, Any]]:
+        # The analyser caps this at 2,000, highest confidence first, with no
+        # offset; D1 mirrors that top set, which is also all it ever held.
         payload = self._get(f"/api/jobs/{job_id}/iocs", {"limit": 2000})
         # An empty set now replaces what D1 holds, so an answer of the wrong shape
         # must not read as "this sample has no indicators".
@@ -424,13 +441,37 @@ def _guarded_insert_batches(
 ) -> list[str]:
     """One INSERT per BATCH_ROWS rows, minus the rows of samples D1 holds from a later analysis."""
     lines: list[str] = []
-    for start in range(0, len(rows), BATCH_ROWS):
-        chunk = rows[start : start + BATCH_ROWS]
+    for chunk in _sized_chunks(rows):
         shas = list(dict.fromkeys(str(row[0]) for row in chunk))
         lines.append(f"INSERT OR REPLACE INTO {table} ({columns}) SELECT * FROM (VALUES")
         lines.append(",\n".join(_row(row) for row in chunk))
         lines.append(f") WHERE column1 NOT IN {_newer_in_d1(finished_by_sha, shas)};")
     return lines
+
+
+# D1 rejects a statement over 100,000 bytes. Values reach 4 KB (a URL) and the
+# guard repeats each sample's sha256 and timestamp, so rows are batched by size
+# as well as count, with room left for the guard and the statement around them.
+MAX_STATEMENT_BYTES = 100_000
+_ROW_BUDGET_BYTES = 70_000
+
+
+def _sized_chunks(rows: Sequence[Sequence[Any]]) -> Iterator[Sequence[Sequence[Any]]]:
+    """Up to BATCH_ROWS rows, cut early when their rendered size would pass the budget.
+
+    The guard costs about 100 bytes per distinct sample, so 200 rows add at most
+    20 KB to the 70 KB of rows: under the limit with the column list to spare.
+    """
+    start = 0
+    size = 0
+    for index, row in enumerate(rows):
+        row_bytes = len(_row(row).encode("utf-8")) + 2
+        if index > start and (index - start >= BATCH_ROWS or size + row_bytes > _ROW_BUDGET_BYTES):
+            yield rows[start:index]
+            start, size = index, 0
+        size += row_bytes
+    if start < len(rows):
+        yield rows[start:]
 
 
 def _replace_batches(

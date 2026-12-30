@@ -927,6 +927,8 @@ def main() -> None:
                     before=args.before,
                 )
                 failures = list(analyzer.failures)
+                oldest_consumed = analyzer.oldest_consumed or oldest_of(samples)
+                exhausted = analyzer.exhausted
         except AnalyzerError as error:
             print(f"error: {error}", file=sys.stderr)
             raise SystemExit(1) from error
@@ -946,7 +948,10 @@ def main() -> None:
             "samples": len(samples),
             "indicators": sum(len(s.indicators) for s in samples),
             "high_water": high_water_of(samples, args.since),
-            "oldest": oldest_of(samples),
+            # Where a backfill continues from, and whether the feed ran out: both
+            # count feed rows consumed, not samples exported (see AnalyzerClient).
+            "oldest": oldest_consumed,
+            "exhausted": exhausted,
             "failures": failures,
             "sql_output": path,
         }
