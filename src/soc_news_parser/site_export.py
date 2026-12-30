@@ -1,6 +1,6 @@
 """Public-safe IoC export for the Malware Analyser website.
 
-The website at malware.nine-security.com runs on the same host as this collector,
+The website at threatanalyzer.nine-security.com runs on the same host as this collector,
 under a different Unix user. It reads one JSON file from a shared, read-only
 directory; this module writes that file from the D1 corpus, which is the same
 data the MCP service answers from.
@@ -32,13 +32,15 @@ from typing import Any
 
 import httpx
 
+from .sample_export import REPORT_URL_TEMPLATE
+
 SCHEMA_VERSION = 2
 PAGE_SIZE = 2000
 MAX_INTEGRATIONS = 6
 MAX_PUBLISHERS = 8
 DEFAULT_DATABASE_ID = "819cd0ac-bd1a-43bd-91fd-9a21a9d34dd3"
 API_URL = "https://api.cloudflare.com/client/v4/accounts/{account}/d1/database/{database}/query"
-SAMPLE_REPORT_URL = "https://malware.nine-security.com/s/{sha256}"
+SAMPLE_REPORT_URL = REPORT_URL_TEMPLATE
 
 Query = Callable[[str], list[dict[str, Any]]]
 

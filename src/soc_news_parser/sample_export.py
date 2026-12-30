@@ -1,6 +1,6 @@
 """The sample side of the corpus: values the malware analyser found in a file.
 
-The analyser at malware.nine-security.com holds what this collector cannot: a
+The analyser at threatanalyzer.nine-security.com holds what this collector cannot: a
 file, and what static analysis says about it. Its indicators are read here and
 pushed to the same D1 database the news side uses, so one lookup can answer from
 both -- while saying which side answered, because the two claims differ in
@@ -34,7 +34,10 @@ from .parser import _is_public_address
 from .publicsuffix import registrable_domain
 
 ANALYZER_BASE_URL = "http://127.0.0.1:18080"
-REPORT_URL_TEMPLATE = "https://malware.nine-security.com/s/{sha256}"
+# The analyser's public address. It was malware.nine-security.com until the
+# 2026-10-27 rename; that name no longer resolves, so a link built on it is dead.
+# site_export reads this too, so the website and D1 cannot disagree about it.
+REPORT_URL_TEMPLATE = "https://threatanalyzer.nine-security.com/s/{sha256}"
 
 # Unauthenticated reads are limited to 120 a minute per address. Staying under it
 # rather than at it leaves room for a human using the site from the same host.

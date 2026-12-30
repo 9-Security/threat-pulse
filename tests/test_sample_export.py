@@ -159,7 +159,7 @@ def test_the_summary_travels_with_the_sample() -> None:
     assert (first.verdict, first.verdict_score) == ("malicious", 91)
     assert (first.family, first.family_confidence) == ("AgentTesla", 80)
     assert first.attack_techniques == ("T1056.001", "T1071.001")
-    assert first.report_url == f"https://malware.nine-security.com/s/{'a' * 64}"
+    assert first.report_url == f"https://threatanalyzer.nine-security.com/s/{'a' * 64}"
 
 
 def test_a_caller_can_arrive_by_md5_or_sha1() -> None:
