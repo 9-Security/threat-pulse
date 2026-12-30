@@ -306,7 +306,7 @@ def _arguments() -> argparse.Namespace:
     )
     export_samples.add_argument(
         "--before",
-        help="backfill: read only samples that finished before this time, and leave "
+        help="backfill: read only samples that finished at or before this time, and leave "
         "sample_state alone; continue from the summary's `oldest` (deploy/backfill-samples.sh)",
     )
     export_samples.add_argument("--output", help="write SQL here instead of stdout")

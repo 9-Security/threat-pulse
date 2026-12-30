@@ -440,3 +440,31 @@ def test_every_statement_stays_under_the_d1_size_limit() -> None:
     db = _d1()
     db.executescript(sql)
     assert db.execute("SELECT count(*) FROM sample_indicators").fetchone() == (260,)
+
+
+def test_a_transient_failure_is_retried_and_a_real_answer_is_not() -> None:
+    """A six-hour backfill must survive a blip, and must not spin on a 404."""
+    answers = {"/api/jobs/j/iocs": [httpx.ConnectError("reset"), httpx.Response(503), httpx.Response(200, json=[])],
+               "/api/jobs/k/iocs": [httpx.Response(404, json={"detail": "not found"})]}
+    calls: list[str] = []
+    waits: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        answer = answers[request.url.path].pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    with AnalyzerClient("http://analyzer.test", client=httpx.Client(transport=httpx.MockTransport(handler)),
+                        sleep=waits.append) as analyzer:
+        assert analyzer.indicators_of("j") == []
+        try:
+            analyzer.indicators_of("k")
+        except AnalyzerError:
+            pass
+        else:
+            raise AssertionError("a 404 is an answer")
+
+    assert calls.count("/api/jobs/j/iocs") == 3 and calls.count("/api/jobs/k/iocs") == 1
+    assert [w for w in waits if w >= 2.0] == [2.0, 8.0]

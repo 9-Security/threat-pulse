@@ -34,6 +34,8 @@ from .parser import _is_public_address
 from .publicsuffix import registrable_domain
 
 ANALYZER_BASE_URL = "http://127.0.0.1:18080"
+# Waits before the second and third attempt of a read that failed transiently.
+RETRY_BACKOFF_SECONDS = (2.0, 8.0)
 # The analyser's public address. It was malware.nine-security.com until the
 # 2026-10-27 rename; that name no longer resolves, so a link built on it is dead.
 # site_export reads this too, so the website and D1 cannot disagree about it.
@@ -173,17 +175,33 @@ class AnalyzerClient:
         self.close()
 
     def _get(self, path: str, params: dict[str, Any] | None = None) -> Any:
-        if self._interval:
-            waited = time.monotonic() - self._last_call
-            if 0 <= waited < self._interval:
-                self._sleep(self._interval - waited)
-        self._last_call = time.monotonic()
-        try:
-            response = self.client.get(f"{self.base_url}{path}", params=params)
-            response.raise_for_status()
-            return response.json()
-        except (httpx.HTTPError, ValueError) as error:
-            raise AnalyzerError(f"{path}: {error}") from error
+        """One read, retried on what passes on its own: a timeout, a 429, a 5xx.
+
+        A backfill makes tens of thousands of these over hours and stops at the
+        first failure, so a single blip must not end it. A 4xx other than 429 is
+        an answer, not a blip, and fails at once.
+        """
+        for attempt, backoff in enumerate((*RETRY_BACKOFF_SECONDS, None)):
+            if self._interval:
+                waited = time.monotonic() - self._last_call
+                if 0 <= waited < self._interval:
+                    self._sleep(self._interval - waited)
+            self._last_call = time.monotonic()
+            try:
+                response = self.client.get(f"{self.base_url}{path}", params=params)
+                response.raise_for_status()
+                return response.json()
+            except httpx.HTTPStatusError as error:
+                status = error.response.status_code
+                if backoff is None or (status != 429 and status < 500):
+                    raise AnalyzerError(f"{path}: {error}") from error
+            except httpx.TransportError as error:
+                if backoff is None:
+                    raise AnalyzerError(f"{path}: {error}") from error
+            except (httpx.HTTPError, ValueError) as error:
+                raise AnalyzerError(f"{path}: {error}") from error
+            self._sleep(backoff)
+        raise AssertionError("unreachable")  # pragma: no cover
 
     def recent(
         self,
@@ -420,8 +438,9 @@ def _newer_in_d1(finished_by_sha: dict[str, str | None], sha256s: Sequence[str])
     A backfill walks from new to old, and the hourly run may land a new job for
     a file while the backfill is still behind it; either way an older analysis
     can arrive after a newer one. Every write below skips these samples, so the
-    newest analysis always wins whatever order the pushes land in. A NULL on
-    either side compares as not newer.
+    newest analysis always wins whatever order the pushes land in. An incoming
+    analysis without a stamp loses to any stored one; a stored row without a
+    stamp is replaced.
     """
     pairs = ", ".join(
         f"({_sql_literal(s)}, {_sql_literal(finished_by_sha.get(s))})" for s in sha256s
@@ -429,7 +448,8 @@ def _newer_in_d1(finished_by_sha: dict[str, str | None], sha256s: Sequence[str])
     return (
         "(SELECT a.sha256 FROM sample_analysis AS a "
         f"JOIN (VALUES {pairs}) AS incoming ON a.sha256 = incoming.column1 "
-        "WHERE a.finished_at > incoming.column2)"
+        "WHERE a.finished_at > incoming.column2 "
+        "OR (incoming.column2 IS NULL AND a.finished_at IS NOT NULL))"
     )
 
 
@@ -449,9 +469,10 @@ def _guarded_insert_batches(
     return lines
 
 
-# D1 rejects a statement over 100,000 bytes. Values reach 4 KB (a URL) and the
-# guard repeats each sample's sha256 and timestamp, so rows are batched by size
-# as well as count, with room left for the guard and the statement around them.
+# D1 rejects a statement over 100,000 bytes. A row runs to about 1 KB (values are
+# capped at MAX_VALUE_CHARS, plus tags) and the guard repeats each sample's sha256
+# and timestamp, so rows are batched by size as well as count, with room left for
+# the guard and the statement around them.
 MAX_STATEMENT_BYTES = 100_000
 _ROW_BUDGET_BYTES = 70_000
 
