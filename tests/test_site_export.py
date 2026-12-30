@@ -211,3 +211,47 @@ def test_d1_returns_rows_on_success(monkeypatch):
     body = {"success": True, "result": [{"results": rows}]}
     run = _runner_with(monkeypatch, lambda request: httpx.Response(200, json=body))
     assert run("SELECT 1") == rows
+
+
+def test_news_service_domains_resolvers_and_boundaries_are_not_published():
+    """Rows stored before a rule existed still pass today's rules on the site."""
+    fake = FakeD1(indicators=[
+        _news(value="coleman.ns.cloudflare.com"),
+        _news(value="qq.com"),
+        _news(value="graph.microsoft.com", action="hunt"),
+        _news(value="dns.google", action="hunt"),
+        _news(value="duckdns.org"),
+        _news(value="8.8.8.8", type="ip"),
+        _news(value="https://graph.microsoft.com/v1.0/me/drive", type="url", action="hunt"),
+        _news(value="evil-c2.example.test"),
+    ])
+
+    values = {item["value"] for item in build_document(fake, now=NOW)["indicators"]}
+
+    assert values == {"https://graph.microsoft.com/v1.0/me/drive", "evil-c2.example.test"}
+
+
+def test_file_shaped_news_domain_is_published_as_a_filename_to_hunt():
+    fake = FakeD1(indicators=[_news(value="webwipe.sh"), _news(value="shop.com.py")])
+
+    by_value = {item["value"]: item for item in build_document(fake, now=NOW)["indicators"]}
+
+    assert by_value["webwipe.sh"]["type"] == "filename"
+    assert by_value["webwipe.sh"]["action"] == "hunt"
+    assert "檔名" in by_value["webwipe.sh"]["reason"]
+    # A third label is a real registration under a ccSLD, not a file.
+    assert by_value["shop.com.py"]["type"] == "domain"
+    assert by_value["shop.com.py"]["action"] == "block"
+
+
+def test_a_value_dropped_from_news_still_shows_from_another_side():
+    fake = FakeD1(
+        indicators=[_news(value="qq.com")],
+        feeds=[{"source": "threatfox", "type": "domain", "value": "qq.com", "threat_type": "x",
+                "malware": None, "first_seen": "2026-10-20", "last_seen": "2026-10-20"}],
+    )
+
+    (item,) = build_document(fake, now=NOW)["indicators"]
+
+    assert item["sides"] == ["feed"]
+    assert item["news"] is None

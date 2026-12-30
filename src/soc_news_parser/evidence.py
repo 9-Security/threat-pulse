@@ -202,6 +202,22 @@ FILE_CONTEXT_RE = re.compile(
     r"\s*(?:is|are|named|called)?\s*[:=]?\s*$",
     re.IGNORECASE,
 )
+# Script and document extensions that are also ccTLDs (Saint Helena, Paraguay,
+# Moldova, Somalia). Undefanged, FILE_RE already reads `loader.py` as a file;
+# defanged (`dpdecrypt[.]py`) or not in FILE_RE at all (`webwipe.sh`,
+# `readme.md`, `libeasy.so`) it reached the domain branch and was confirmed as a
+# blockable domain. Two labels only: a third label is where a real registration
+# under a ccSLD lives (`shop.com.py`), and a lone stem plus one of these is far
+# more often a file in an IoC table than a host.
+SCRIPT_EXTENSION_TLDS = frozenset({"sh", "py", "md", "so"})
+
+
+def is_file_shaped_domain(value: str) -> bool:
+    """True for a two-label name whose "TLD" is a script/document extension."""
+    labels = value.strip(".").lower().split(".")
+    return len(labels) == 2 and labels[-1] in SCRIPT_EXTENSION_TLDS
+
+
 def normalize_heading(line: str) -> str:
     text = line.strip()
     text = re.sub(r"^#{1,6}\s+", "", text)
@@ -338,6 +354,8 @@ def _line_matches(line: str) -> Iterable[tuple[str, re.Match[str]]]:
                         for label in labels
                     ):
                         continue
+                    if is_file_shaped_domain(".".join(labels)):
+                        indicator_type = "filename"
             if indicator_type == "ip":
                 prefix = line[: span[0]]
                 if IP_VERSION_CONTEXT_RE.search(prefix):

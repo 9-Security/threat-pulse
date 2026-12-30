@@ -16,6 +16,9 @@ What is written, and what is not
     KEV and CVSS, and the names of the feeds and integrations that listed them;
   * one citation per news value (the most recent article), and the analyser
     report link for sample values;
+  * news rows pass the current rules first (`_news_row_for_site`): bare service
+    domains, public resolvers and registry boundaries are left out, and a
+    file-shaped name (`webwipe.sh`) is written as a filename to hunt;
   * NOT written: `context` (a source sentence), `canonical_body` (publisher text
     under redistribution terms), `raw_value`, and the analyser's job data.
 """
@@ -32,6 +35,8 @@ from typing import Any
 
 import httpx
 
+from .analyst import is_official_brand_host, is_public_dns, is_unsafe_domain_boundary
+from .evidence import is_file_shaped_domain
 from .sample_export import REPORT_URL_TEMPLATE
 
 SCHEMA_VERSION = 2
@@ -43,6 +48,33 @@ API_URL = "https://api.cloudflare.com/client/v4/accounts/{account}/d1/database/{
 SAMPLE_REPORT_URL = REPORT_URL_TEMPLATE
 
 Query = Callable[[str], list[dict[str, Any]]]
+
+
+FILE_SHAPED_REASON = "端點 hash／檔名 hunt；原文以網域格式書寫，實為檔名"
+
+
+def _news_row_for_site(row: dict[str, Any]) -> dict[str, Any] | None:
+    """Apply the current judgement to a stored news row, or drop it.
+
+    D1 keeps each day's rows as the collector judged them that day, so a rule
+    added later (more service apexes, file-shaped names) does not reach older
+    days. The site reads every day, so it applies the rules here: a bare service
+    domain, public resolver or registry boundary is not an indicator to publish
+    (a URL on one still is -- the path is the finding), and `webwipe.sh` is a
+    file name to hunt, not a domain to block.
+    """
+    kind, value = row["type"], row["value"]
+    if kind == "domain" and (
+        is_official_brand_host("domain", value)
+        or is_public_dns("domain", value)
+        or is_unsafe_domain_boundary(value)
+    ):
+        return None
+    if kind == "ip" and is_public_dns("ip", value):
+        return None
+    if kind == "domain" and is_file_shaped_domain(value):
+        return {**row, "type": "filename", "action": "hunt", "reason": FILE_SHAPED_REASON}
+    return row
 
 
 class ExportError(RuntimeError):
@@ -252,7 +284,9 @@ def build_document(
         "cvss_score, cvss_severity, source, article_title, article_url",
         "WHERE status = 'confirmed'",
     ):
-        merged.news_row(row)
+        site_row = _news_row_for_site(row)
+        if site_row is not None:
+            merged.news_row(site_row)
     for row in _pages(
         query,
         "sample_indicators",
