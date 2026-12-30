@@ -220,9 +220,10 @@ def test_the_sql_is_upserts_and_carries_the_freshness_in_the_same_batch() -> Non
     assert "INSERT OR REPLACE INTO sample_indicators" in sql
     assert "INSERT OR REPLACE INTO sample_state" in sql
     deletes = [line for line in sql.splitlines() if line.startswith("DELETE")]
-    assert deletes == [
-        f"DELETE FROM sample_indicators WHERE sha256 IN ('{'a' * 64}', '{'b' * 64}');"
-    ], "only the samples just read are replaced; a table is never emptied"
+    assert len(deletes) == 1
+    assert deletes[0].startswith(
+        f"DELETE FROM sample_indicators WHERE sha256 IN ('{'a' * 64}', '{'b' * 64}') AND "
+    ), "only the samples just read are replaced; a table is never emptied"
     assert sql.index("DELETE") < sql.index("INSERT OR REPLACE INTO sample_indicators")
     assert sql.index("sample_state") > sql.index("sample_indicators"), "freshness is written last"
     assert "'2026-09-29T08:04:00+00:00'" in sql
@@ -289,14 +290,116 @@ def test_a_value_the_analyser_dropped_leaves_d1_on_the_next_export() -> None:
 def test_a_backfill_reads_older_samples_and_leaves_the_watermark_alone() -> None:
     """Re-reading the old corpus must not drag the hourly run's high water back."""
     with analyzer_client() as analyzer:
-        older = collect_samples(analyzer, before="2026-09-29T08:04:00+00:00")
+        older = collect_samples(analyzer, before="2026-09-29T08:03:59+00:00")
 
     assert [s.sha256[:1] for s in older] == ["b"], "only samples that finished before the mark"
     assert oldest_of(older) == "2026-09-28T08:04:00+00:00", "where the next chunk starts"
     sql = render_sql(older, write_state=False)
     assert "sample_state" not in sql
-    assert f"DELETE FROM sample_indicators WHERE sha256 IN ('{'b' * 64}');" in sql
+    assert f"DELETE FROM sample_indicators WHERE sha256 IN ('{'b' * 64}') AND " in sql
 
+    # The boundary is inclusive: a sample sharing the previous chunk's oldest stamp
+    # is read again rather than skipped.
     with analyzer_client() as analyzer:
-        assert collect_samples(analyzer, before="2026-09-28T08:04:00+00:00") == []
+        again = collect_samples(analyzer, before="2026-09-28T08:04:00+00:00")
+    assert [s.sha256[:1] for s in again] == ["b"]
+    with analyzer_client() as analyzer:
+        assert collect_samples(analyzer, before="2026-09-28T08:03:59+00:00") == []
     assert oldest_of([]) is None
+
+
+def _d1() -> sqlite3.Connection:
+    db = sqlite3.connect(":memory:")
+    db.executescript(SCHEMA.read_text(encoding="utf-8"))
+    return db
+
+
+def _indicator(sha: str, value: str) -> "SampleIndicator":
+    from soc_news_parser.sample_export import SampleIndicator
+
+    return SampleIndicator(
+        sha256=sha, indicator_type="domain", value=value, confidence=50,
+        integration="strings_entropy", tags=(), first_seen_at="2026-06-01T00:00:00Z",
+        registrable_lc=value,
+    )
+
+
+def _analysis(sha: str, finished: str | None, verdict: str, *values: str) -> "SampleAnalysis":
+    from soc_news_parser.sample_export import SampleAnalysis
+
+    return SampleAnalysis(
+        sha256=sha, md5=None, sha1=None, size_bytes=None, file_type=None,
+        submitted_at=None, finished_at=finished, verdict=verdict, verdict_score=None,
+        family=None, family_confidence=None, attack_techniques=(), ioc_total=None,
+        indicators=tuple(_indicator(sha, v) for v in values),
+    )
+
+
+def test_an_older_analysis_never_replaces_a_newer_one_in_d1() -> None:
+    """A backfill reaches a re-submitted file's old job after its new one has landed."""
+    sha = "d" * 64
+    db = _d1()
+    db.executescript(render_sql([_analysis(sha, "2026-12-01T00:00:00Z", "malicious", "new.example")]))
+    db.executescript(render_sql([_analysis(sha, "2026-06-01T00:00:00Z", "clean", "old.example")],
+                                write_state=False))
+
+    assert db.execute("SELECT finished_at, verdict FROM sample_analysis WHERE sha256 = ?",
+                      (sha,)).fetchall() == [("2026-12-01T00:00:00Z", "malicious")]
+    assert db.execute("SELECT value FROM sample_indicators WHERE sha256 = ?",
+                      (sha,)).fetchall() == [("new.example",)]
+
+    # The same or a later analysis still replaces the set.
+    db.executescript(render_sql([_analysis(sha, "2026-12-01T00:00:00Z", "malicious", "kept.example")]))
+    assert db.execute("SELECT value FROM sample_indicators WHERE sha256 = ?",
+                      (sha,)).fetchall() == [("kept.example",)]
+    # A sample with no stored analysis, or no finished_at, is written as before.
+    other = "e" * 64
+    db.executescript(render_sql([_analysis(other, None, "suspicious", "x.example")]))
+    assert db.execute("SELECT value FROM sample_indicators WHERE sha256 = ?",
+                      (other,)).fetchall() == [("x.example",)]
+
+
+def test_a_resubmitted_file_contributes_only_its_newest_job() -> None:
+    """The feed has a row per job; the older job's set must not be merged in."""
+    feed = [
+        {"sha256": "A" * 64, "job_id": "job-1", "finished_at": "2026-09-29T08:04:00+00:00"},
+        {"sha256": "A" * 64, "job_id": "job-old", "finished_at": "2026-06-01T08:04:00+00:00"},
+    ]
+    read: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/api/feed/recent":
+            offset = int(request.url.params.get("offset", 0))
+            return httpx.Response(200, json={"items": feed if offset == 0 else []})
+        read.append(path)
+        if path.endswith("/iocs"):
+            return httpx.Response(200, json=IOCS.get(path.split("/")[3], [
+                {"ioc_type": "domain", "value": "old.example", "confidence": 50}]))
+        return httpx.Response(200, json={})
+
+    with AnalyzerClient("http://analyzer.test", client=httpx.Client(transport=httpx.MockTransport(handler)),
+                        sleep=lambda _: None) as analyzer:
+        samples = collect_samples(analyzer)
+
+    assert [s.finished_at for s in samples] == ["2026-09-29T08:04:00+00:00"]
+    assert not any("job-old" in path for path in read), "the older job is not even read"
+    assert "old.example" not in {i.value for i in samples[0].indicators}
+
+
+def test_an_iocs_answer_of_the_wrong_shape_skips_the_sample() -> None:
+    """An empty set now deletes what D1 holds, so a non-list answer must not read as empty."""
+    with analyzer_client() as analyzer:
+        real = analyzer._get
+
+        def shaped(path: str, params: dict | None = None):
+            if path.endswith("/iocs"):
+                return {"items": []}
+            return real(path, params)
+
+        analyzer._get = shaped  # type: ignore[method-assign]
+        samples = collect_samples(analyzer)
+        failures = list(analyzer.failures)
+
+    assert samples == []
+    assert len(failures) == 2 and all("expected a list" in note for note in failures)

@@ -190,7 +190,7 @@ class AnalyzerClient:
 
         The feed is ordered by `finished_at` descending, so a run stops at the
         last run's high water mark instead of reading the whole corpus again.
-        `before` skips everything that finished at or after it, which is how a
+        `before` skips everything that finished after it, which is how a
         backfill walks the older corpus in bounded chunks.
         """
         seen = 0
@@ -208,7 +208,9 @@ class AnalyzerClient:
                 finished = _text(item.get("finished_at")) or _text(item.get("submitted_at"))
                 if stop_at and finished and finished <= stop_at:
                     return
-                if before and (not finished or finished >= before):
+                # `>`, not `>=`: a sample sharing the previous chunk's oldest stamp is
+                # read again rather than skipped; a re-read changes nothing.
+                if before and (not finished or finished > before):
                     continue
                 yield item
                 seen += 1
@@ -228,7 +230,11 @@ class AnalyzerClient:
 
     def indicators_of(self, job_id: str) -> list[dict[str, Any]]:
         payload = self._get(f"/api/jobs/{job_id}/iocs", {"limit": 2000})
-        return [row for row in payload if isinstance(row, dict)] if isinstance(payload, list) else []
+        # An empty set now replaces what D1 holds, so an answer of the wrong shape
+        # must not read as "this sample has no indicators".
+        if not isinstance(payload, list):
+            raise AnalyzerError(f"/api/jobs/{job_id}/iocs: expected a list")
+        return [row for row in payload if isinstance(row, dict)]
 
     def summary_of(self, job_id: str) -> dict[str, Any]:
         payload = self._get(f"/api/jobs/{job_id}/threat-intel-summary")
@@ -304,11 +310,18 @@ def collect_samples(
     recorded on the client so the caller can report it.
     """
     samples: list[SampleAnalysis] = []
+    seen: set[str] = set()
     for item in client.recent(stop_at=stop_at, max_samples=max_samples, before=before):
         sha256 = _text(item.get("sha256"))
         job_id = _text(item.get("job_id"))
         if not sha256 or not job_id:
             continue
+        # The feed has one row per job, newest first, and a file submitted again
+        # gets a new job. The first row is the sample's current analysis; an older
+        # job's set must not be merged into it or replace it.
+        if sha256.lower() in seen:
+            continue
+        seen.add(sha256.lower())
         try:
             rows = client.indicators_of(job_id)
         except AnalyzerError as error:
@@ -384,29 +397,60 @@ SAMPLE_INDICATOR_COLUMNS = (
 BATCH_ROWS = 200
 
 
-def _insert_batches(rows: Sequence[Sequence[Any]], table: str, columns: str) -> list[str]:
+def _newer_in_d1(finished_by_sha: dict[str, str | None], sha256s: Sequence[str]) -> str:
+    """The samples among these that D1 already holds from a later analysis.
+
+    A backfill walks from new to old, and the hourly run may land a new job for
+    a file while the backfill is still behind it; either way an older analysis
+    can arrive after a newer one. Every write below skips these samples, so the
+    newest analysis always wins whatever order the pushes land in. A NULL on
+    either side compares as not newer.
+    """
+    pairs = ", ".join(
+        f"({_sql_literal(s)}, {_sql_literal(finished_by_sha.get(s))})" for s in sha256s
+    )
+    return (
+        "(SELECT a.sha256 FROM sample_analysis AS a "
+        f"JOIN (VALUES {pairs}) AS incoming ON a.sha256 = incoming.column1 "
+        "WHERE a.finished_at > incoming.column2)"
+    )
+
+
+def _guarded_insert_batches(
+    rows: Sequence[Sequence[Any]],
+    table: str,
+    columns: str,
+    finished_by_sha: dict[str, str | None],
+) -> list[str]:
+    """One INSERT per BATCH_ROWS rows, minus the rows of samples D1 holds from a later analysis."""
     lines: list[str] = []
     for start in range(0, len(rows), BATCH_ROWS):
         chunk = rows[start : start + BATCH_ROWS]
-        lines.append(f"INSERT OR REPLACE INTO {table} ({columns}) VALUES")
-        lines.append(",\n".join(_row(row) for row in chunk) + ";")
+        shas = list(dict.fromkeys(str(row[0]) for row in chunk))
+        lines.append(f"INSERT OR REPLACE INTO {table} ({columns}) SELECT * FROM (VALUES")
+        lines.append(",\n".join(_row(row) for row in chunk))
+        lines.append(f") WHERE column1 NOT IN {_newer_in_d1(finished_by_sha, shas)};")
     return lines
 
 
-def _replace_batches(sha256s: Sequence[str], table: str) -> list[str]:
+def _replace_batches(
+    sha256s: Sequence[str], table: str, finished_by_sha: dict[str, str | None]
+) -> list[str]:
     """Drop what D1 holds for these samples, so the insert that follows is the whole set.
 
     The analyser's indicators for a sample can shrink -- its false-positive guards
     get stricter and its cleanup removes what they now reject. An upsert alone
     would keep the rejected values in D1 forever. Only samples whose indicators
     were actually read reach here (`collect_samples` skips one whose read failed),
-    so a failed fetch cannot empty a sample.
+    so a failed fetch cannot empty a sample; and a sample D1 holds from a later
+    analysis is left alone (`_newer_in_d1`).
     """
     lines: list[str] = []
     for start in range(0, len(sha256s), BATCH_ROWS):
         chunk = sha256s[start : start + BATCH_ROWS]
         lines.append(
-            f"DELETE FROM {table} WHERE sha256 IN ({', '.join(_sql_literal(s) for s in chunk)});"
+            f"DELETE FROM {table} WHERE sha256 IN ({', '.join(_sql_literal(s) for s in chunk)}) "
+            f"AND sha256 NOT IN {_newer_in_d1(finished_by_sha, chunk)};"
         )
     return lines
 
@@ -482,9 +526,16 @@ def render_sql(
         f"-- sample side of the corpus: {len(analysis_rows)} sample(s), "
         f"{len(indicator_rows)} indicator(s); no file contents.",
     ]
-    lines.extend(_insert_batches(analysis_rows, "sample_analysis", SAMPLE_ANALYSIS_COLUMNS))
-    lines.extend(_replace_batches([s.sha256 for s in samples], "sample_indicators"))
-    lines.extend(_insert_batches(indicator_rows, "sample_indicators", SAMPLE_INDICATOR_COLUMNS))
+    finished = {s.sha256: s.finished_at for s in samples}
+    lines.extend(
+        _guarded_insert_batches(analysis_rows, "sample_analysis", SAMPLE_ANALYSIS_COLUMNS, finished)
+    )
+    lines.extend(_replace_batches([s.sha256 for s in samples], "sample_indicators", finished))
+    lines.extend(
+        _guarded_insert_batches(
+            indicator_rows, "sample_indicators", SAMPLE_INDICATOR_COLUMNS, finished
+        )
+    )
     if not write_state:
         return "\n".join(lines) + "\n"
     lines.append(

@@ -57,16 +57,18 @@ while :; do
     echo "export failed; resume with BEFORE=$before" >&2
     exit 1
   fi
-  count="$(run_py deploy/first_field.py --plain samples < "$summary")" || count=""
-  if [ "${count:-0}" = "0" ]; then
-    # Zero samples is also what a chunk looks like when every indicator read
-    # failed; the summary's failures tell the two apart.
-    failures="$(run_py deploy/first_field.py --plain failures < "$summary")" || failures=""
-    if [ -n "$failures" ] && [ "$failures" != "[]" ]; then
-      cat "$summary" >&2
-      echo "reads failed; resume with BEFORE=$before" >&2
-      exit 1
-    fi
+  # Read every chunk's summary strictly. Unparsable output, or any read that
+  # failed, stops the run before the push: pushing a chunk with skipped samples
+  # would move the cursor past them, and a re-read whose summary call failed would
+  # overwrite good md5/sha1/family columns with NULL. A retried chunk is idempotent.
+  if ! count="$(run_py deploy/first_field.py --plain samples < "$summary")" ||
+     ! failures="$(run_py deploy/first_field.py --plain failures < "$summary")" ||
+     [ -z "$count" ] || [ "$failures" != "[]" ]; then
+    cat "$summary" >&2
+    echo "unreadable summary or failed reads; resume with BEFORE=$before" >&2
+    exit 1
+  fi
+  if [ "$count" = "0" ]; then
     echo "backfill complete: ${total} sample(s) re-read"
     exit 0
   fi
@@ -78,8 +80,19 @@ while :; do
   oldest="$(run_py deploy/first_field.py --plain oldest < "$summary")" || oldest=""
   total=$((total + count))
   echo "pushed ${count} sample(s) finished before ${before}; ${total} so far"
-  if [ -z "$oldest" ] || [ "$oldest" = "$before" ]; then
-    echo "no older finished_at to continue from; stopping at BEFORE=$before" >&2
+  if [ -z "$oldest" ]; then
+    echo "no finished_at to continue from; stopping at BEFORE=$before" >&2
+    exit 1
+  fi
+  # The boundary is inclusive, so the last chunk re-reads only the samples that
+  # share the previous oldest stamp. Fewer than a full chunk of those means the
+  # feed ended; a full chunk of one stamp would loop forever, so stop loudly.
+  if [ "$oldest" = "$before" ]; then
+    if [ "$count" -lt "$CHUNK" ]; then
+      echo "backfill complete: ${total} sample(s) re-read"
+      exit 0
+    fi
+    echo "a whole chunk shares finished_at=$before; raise CHUNK and resume" >&2
     exit 1
   fi
   before="$oldest"
