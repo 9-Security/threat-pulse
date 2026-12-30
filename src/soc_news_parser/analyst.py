@@ -155,7 +155,9 @@ PUBLIC_SUFFIX_REASON = (
     "此名稱是 Public Suffix List 上的註冊邊界，其下為互不相關的租戶；"
     "封鎖它會波及全部，改為 hunt 複核"
 )
-# Official brand apexes only. Match host == apex or host.endswith("." + apex).
+# Official brand and mainstream-service apexes (mail providers, CDNs' own
+# nameservers, game platforms): blocking them breaks ordinary traffic.
+# Match host == apex or host.endswith("." + apex).
 # Registry boundaries do not belong here -- `gitlab.io`, `github.io` and
 # `it.com` are public suffixes and are handled by is_unsafe_domain_boundary().
 # `squarespace.com` reads like one but is not: it is an ordinary registrable
@@ -168,26 +170,37 @@ BRAND_APEXES = frozenset(
         "anthropic.com",
         "apple.com",
         "atlassian.com",
+        "battle.net",
+        "bing.com",
         "brave.com",
         "chatgpt.com",
         "cisco.com",
         "claude.ai",
+        "cloudflare.com",
         "crowdstrike.com",
         "docker.com",
+        "epicgames.com",
         "facebook.com",
         "github.com",
         "gitlab.com",
         "gmail.com",
+        "gmx.com",
         "google.com",
+        "hotmail.com",
         "ibm.com",
         "icloud.com",
+        "instagram.com",
         "intel.com",
         "linkedin.com",
         "live.com",
+        "mail.com",
+        "mail.ru",
         "meta.com",
         "microsoft.com",
         "microsoftonline.com",
         "mozilla.org",
+        "msn.com",
+        "netflix.com",
         "nvidia.com",
         "office.com",
         "office365.com",
@@ -196,16 +209,24 @@ BRAND_APEXES = frozenset(
         "outlook.com",
         "paloaltonetworks.com",
         "paypal.com",
+        "proton.me",
+        "qq.com",
         "redhat.com",
+        "roblox.com",
         "salesforce.com",
         "sentinelone.com",
         "slack.com",
+        "spotify.com",
         "twitter.com",
         "ubuntu.com",
         "vmware.com",
+        "whatsapp.com",
         "windows.com",
         "x.com",
+        "yahoo.com",
+        "yandex.ru",
         "youtube.com",
+        "zoho.com",
         "zoom.us",
     }
 )

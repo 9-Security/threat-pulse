@@ -163,6 +163,12 @@ def test_official_brand_host_stays_confirmed_but_is_hunt_not_block() -> None:
         }
     )
     assert is_official_brand_host("domain", "claude.ai")
+    # Mainstream services seen confirmed as `block` on the news side.
+    for host in ("coleman.ns.cloudflare.com", "qq.com", "mail.ru", "gmx.com",
+                 "mail.com", "auth.roblox.com", "telemetry.battle.net"):
+        assert is_official_brand_host("domain", host), host
+    assert not is_official_brand_host("domain", "gmail-com.mail-verify.example")
+    assert not is_official_brand_host("domain", "xqq.com")
     assert is_official_brand_host("domain", "code.claude.ai")
     assert not is_official_brand_host("domain", "claude.ai.download-app.us")
     assert not is_official_brand_host("domain", "claude-desktop.gitlab.io")

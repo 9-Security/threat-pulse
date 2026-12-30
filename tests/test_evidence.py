@@ -380,6 +380,32 @@ loader.py
     }
 
 
+def test_script_extensions_that_are_cctlds_are_filenames_even_defanged() -> None:
+    """`webwipe.sh` was confirmed as a blockable domain: .sh is Saint Helena."""
+    article = article_with_mixed_evidence()
+    article.body = """Indicators of Compromise
+webwipe.sh
+dpdecrypt[.]py
+readme.md
+libeasy.so
+shop[.]com[.]py
+gitnow[.]dev
+"""
+    manifest = build_manifest(article)
+    kinds = {
+        item.normalized_value: item.indicator_type for item in manifest.evidence
+    }
+
+    assert kinds == {
+        "webwipe.sh": "filename",
+        "dpdecrypt.py": "filename",
+        "readme.md": "filename",
+        "libeasy.so": "filename",
+        "shop.com.py": "domain",
+        "gitnow.dev": "domain",
+    }
+
+
 def test_file_name_lead_ins_named_in_the_readme_all_match() -> None:
     for lead in ("File name(s):", "Filename:", "File names", "attachment:", "payload is"):
         article = article_with_mixed_evidence()
