@@ -43,6 +43,7 @@ from .sample_export import (
     AnalyzerError,
     collect_samples,
     high_water_of,
+    oldest_of,
     render_sql as render_sample_sql,
 )
 from .feed_export import collect_feeds, summary_of as feed_summary_of
@@ -302,6 +303,11 @@ def _arguments() -> argparse.Namespace:
     )
     export_samples.add_argument(
         "--max-samples", type=int, help="stop after this many samples, for a first pass"
+    )
+    export_samples.add_argument(
+        "--before",
+        help="backfill: read only samples that finished at or before this time, and leave "
+        "sample_state alone; continue from the summary's `oldest` (deploy/backfill-samples.sh)",
     )
     export_samples.add_argument("--output", help="write SQL here instead of stdout")
 
@@ -915,13 +921,22 @@ def main() -> None:
         try:
             with AnalyzerClient(args.analyzer_url) as analyzer:
                 samples = collect_samples(
-                    analyzer, stop_at=args.since, max_samples=args.max_samples
+                    analyzer,
+                    stop_at=args.since,
+                    max_samples=args.max_samples,
+                    before=args.before,
                 )
                 failures = list(analyzer.failures)
+                oldest_consumed = analyzer.oldest_consumed or oldest_of(samples)
+                exhausted = analyzer.exhausted
         except AnalyzerError as error:
             print(f"error: {error}", file=sys.stderr)
             raise SystemExit(1) from error
-        sql = render_sample_sql(samples, high_water=high_water_of(samples, args.since))
+        sql = render_sample_sql(
+            samples,
+            high_water=high_water_of(samples, args.since),
+            write_state=not args.before,
+        )
         if args.output:
             path = _atomic_write(args.output, sql)
         else:
@@ -933,6 +948,10 @@ def main() -> None:
             "samples": len(samples),
             "indicators": sum(len(s.indicators) for s in samples),
             "high_water": high_water_of(samples, args.since),
+            # Where a backfill continues from, and whether the feed ran out: both
+            # count feed rows consumed, not samples exported (see AnalyzerClient).
+            "oldest": oldest_consumed,
+            "exhausted": exhausted,
             "failures": failures,
             "sql_output": path,
         }

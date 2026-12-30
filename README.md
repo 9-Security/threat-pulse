@@ -418,6 +418,8 @@ D1 裡的指標有三個來源，各存在自己的表，回答時分得出是�
 | 樣本 | Malware Analyzer 在檔案裡找到的值 | `sample_indicators`、`sample_analysis` | 每小時 |
 | 情資清單 | abuse.ch 列管的惡意基礎設施；Emerging Threats 的已遭入侵主機 IP | `feed_indicators`、`feed_state` | 每 6 小時 |
 
+樣本端每小時只讀比 `sample_state.high_water` 新的樣本；每個讀到的樣本，`sample_indicators` 會整組換成 analyzer 現在回報的值（先刪該樣本的列再寫入，同一批次）。analyzer 收緊誤判規則並執行 `app.ioc_cleanup` 之後，已在 D1 的舊樣本要重讀一次才會同步：在主機上跑一次 `deploy/backfill-samples.sh`（由新到舊每段 400 個、不動 `sample_state`、中斷時印出續跑用的 `BEFORE`；約 1 萬個樣本需 6 小時，用法見腳本開頭）。
+
 情資清單收：
 
 - **ThreatFox** `get_iocs`，API 最多回 7 天；只留信心 ≥ 75，丟掉 ThreatFox 標為 `is_compromised` 的被入侵正常網站。每種威脅類型都留，並記錄是 C2（`botnet_cc`）、散布點（`payload_delivery`）或惡意檔案（`payload`）。

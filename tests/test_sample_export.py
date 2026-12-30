@@ -1,11 +1,15 @@
 import json
+import sqlite3
+from pathlib import Path
 
 import httpx
 
 from soc_news_parser.sample_export import (
     AnalyzerClient,
+    AnalyzerError,
     collect_samples,
     high_water_of,
+    oldest_of,
     render_sql,
 )
 
@@ -159,7 +163,7 @@ def test_the_summary_travels_with_the_sample() -> None:
     assert (first.verdict, first.verdict_score) == ("malicious", 91)
     assert (first.family, first.family_confidence) == ("AgentTesla", 80)
     assert first.attack_techniques == ("T1056.001", "T1071.001")
-    assert first.report_url == f"https://malware.nine-security.com/s/{'a' * 64}"
+    assert first.report_url == f"https://threatanalyzer.nine-security.com/s/{'a' * 64}"
 
 
 def test_a_caller_can_arrive_by_md5_or_sha1() -> None:
@@ -215,7 +219,12 @@ def test_the_sql_is_upserts_and_carries_the_freshness_in_the_same_batch() -> Non
     assert "INSERT OR REPLACE INTO sample_analysis" in sql
     assert "INSERT OR REPLACE INTO sample_indicators" in sql
     assert "INSERT OR REPLACE INTO sample_state" in sql
-    assert "DELETE" not in sql, "a re-run must not empty a table it then fails to fill"
+    deletes = [line for line in sql.splitlines() if line.startswith("DELETE")]
+    assert len(deletes) == 1
+    assert deletes[0].startswith(
+        f"DELETE FROM sample_indicators WHERE sha256 IN ('{'a' * 64}', '{'b' * 64}') AND "
+    ), "only the samples just read are replaced; a table is never emptied"
+    assert sql.index("DELETE") < sql.index("INSERT OR REPLACE INTO sample_indicators")
     assert sql.index("sample_state") > sql.index("sample_indicators"), "freshness is written last"
     assert "'2026-09-29T08:04:00+00:00'" in sql
     assert json.dumps(["T1056.001", "T1071.001"]).replace('"', '"') in sql or "T1056.001" in sql
@@ -242,3 +251,220 @@ def test_a_quote_in_a_value_cannot_break_the_batch() -> None:
         indicators=(nasty,),
     )
     assert "O''Brien" in render_sql([sample])
+
+
+SCHEMA = Path(__file__).resolve().parents[1] / "deploy" / "d1" / "schema.sql"
+
+
+def test_a_value_the_analyser_dropped_leaves_d1_on_the_next_export() -> None:
+    """The analyser's guards get stricter and its cleanup removes old false positives.
+
+    An upsert alone would keep those values in D1 for good; re-exporting a sample
+    must leave exactly what the analyser now reports for it, and nothing else.
+    """
+    from dataclasses import replace
+
+    with analyzer_client() as analyzer:
+        samples = collect_samples(analyzer)
+    db = sqlite3.connect(":memory:")
+    db.executescript(SCHEMA.read_text(encoding="utf-8"))
+    db.executescript(render_sql(samples))
+
+    first = next(s for s in samples if s.sha256.startswith("a"))
+    kept = tuple(i for i in first.indicators if i.indicator_type != "mutex")
+    db.executescript(render_sql([replace(first, indicators=kept)]))
+
+    rows = set(db.execute("SELECT indicator_type, value FROM sample_indicators WHERE sha256 = ?", (first.sha256,)))
+    assert rows == {(i.indicator_type, i.value) for i in kept}
+    assert ("mutex", "Global\\\\AgentTeslaMutex") not in rows
+
+    # A failed read never reaches render_sql, so it cannot empty a sample.
+    def unreadable(job_id: str) -> list[dict]:
+        raise AnalyzerError(f"{job_id}: down")
+
+    with analyzer_client() as analyzer:
+        analyzer.indicators_of = unreadable  # type: ignore[method-assign]
+        assert collect_samples(analyzer) == [], "a sample whose indicators failed is skipped"
+
+
+def test_a_backfill_reads_older_samples_and_leaves_the_watermark_alone() -> None:
+    """Re-reading the old corpus must not drag the hourly run's high water back."""
+    with analyzer_client() as analyzer:
+        older = collect_samples(analyzer, before="2026-09-29T08:03:59+00:00")
+
+    assert [s.sha256[:1] for s in older] == ["b"], "only samples that finished before the mark"
+    assert oldest_of(older) == "2026-09-28T08:04:00+00:00", "where the next chunk starts"
+    sql = render_sql(older, write_state=False)
+    assert "sample_state" not in sql
+    assert f"DELETE FROM sample_indicators WHERE sha256 IN ('{'b' * 64}') AND " in sql
+
+    # The boundary is inclusive: a sample sharing the previous chunk's oldest stamp
+    # is read again rather than skipped.
+    with analyzer_client() as analyzer:
+        again = collect_samples(analyzer, before="2026-09-28T08:04:00+00:00")
+    assert [s.sha256[:1] for s in again] == ["b"]
+    with analyzer_client() as analyzer:
+        assert collect_samples(analyzer, before="2026-09-28T08:03:59+00:00") == []
+    assert oldest_of([]) is None
+
+
+def _d1() -> sqlite3.Connection:
+    db = sqlite3.connect(":memory:")
+    db.executescript(SCHEMA.read_text(encoding="utf-8"))
+    return db
+
+
+def _indicator(sha: str, value: str) -> "SampleIndicator":
+    from soc_news_parser.sample_export import SampleIndicator
+
+    return SampleIndicator(
+        sha256=sha, indicator_type="domain", value=value, confidence=50,
+        integration="strings_entropy", tags=(), first_seen_at="2026-06-01T00:00:00Z",
+        registrable_lc=value,
+    )
+
+
+def _analysis(sha: str, finished: str | None, verdict: str, *values: str) -> "SampleAnalysis":
+    from soc_news_parser.sample_export import SampleAnalysis
+
+    return SampleAnalysis(
+        sha256=sha, md5=None, sha1=None, size_bytes=None, file_type=None,
+        submitted_at=None, finished_at=finished, verdict=verdict, verdict_score=None,
+        family=None, family_confidence=None, attack_techniques=(), ioc_total=None,
+        indicators=tuple(_indicator(sha, v) for v in values),
+    )
+
+
+def test_an_older_analysis_never_replaces_a_newer_one_in_d1() -> None:
+    """A backfill reaches a re-submitted file's old job after its new one has landed."""
+    sha = "d" * 64
+    db = _d1()
+    db.executescript(render_sql([_analysis(sha, "2026-12-01T00:00:00Z", "malicious", "new.example")]))
+    db.executescript(render_sql([_analysis(sha, "2026-06-01T00:00:00Z", "clean", "old.example")],
+                                write_state=False))
+
+    assert db.execute("SELECT finished_at, verdict FROM sample_analysis WHERE sha256 = ?",
+                      (sha,)).fetchall() == [("2026-12-01T00:00:00Z", "malicious")]
+    assert db.execute("SELECT value FROM sample_indicators WHERE sha256 = ?",
+                      (sha,)).fetchall() == [("new.example",)]
+
+    # The same or a later analysis still replaces the set.
+    db.executescript(render_sql([_analysis(sha, "2026-12-01T00:00:00Z", "malicious", "kept.example")]))
+    assert db.execute("SELECT value FROM sample_indicators WHERE sha256 = ?",
+                      (sha,)).fetchall() == [("kept.example",)]
+    # A sample with no stored analysis, or no finished_at, is written as before.
+    other = "e" * 64
+    db.executescript(render_sql([_analysis(other, None, "suspicious", "x.example")]))
+    assert db.execute("SELECT value FROM sample_indicators WHERE sha256 = ?",
+                      (other,)).fetchall() == [("x.example",)]
+
+
+def test_a_resubmitted_file_contributes_only_its_newest_job() -> None:
+    """The feed has a row per job; the older job's set must not be merged in."""
+    feed = [
+        {"sha256": "A" * 64, "job_id": "job-1", "finished_at": "2026-09-29T08:04:00+00:00"},
+        {"sha256": "A" * 64, "job_id": "job-old", "finished_at": "2026-06-01T08:04:00+00:00"},
+    ]
+    read: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/api/feed/recent":
+            offset = int(request.url.params.get("offset", 0))
+            return httpx.Response(200, json={"items": feed if offset == 0 else []})
+        read.append(path)
+        if path.endswith("/iocs"):
+            return httpx.Response(200, json=IOCS.get(path.split("/")[3], [
+                {"ioc_type": "domain", "value": "old.example", "confidence": 50}]))
+        return httpx.Response(200, json={})
+
+    with AnalyzerClient("http://analyzer.test", client=httpx.Client(transport=httpx.MockTransport(handler)),
+                        sleep=lambda _: None) as analyzer:
+        samples = collect_samples(analyzer)
+
+    assert [s.finished_at for s in samples] == ["2026-09-29T08:04:00+00:00"]
+    assert not any("job-old" in path for path in read), "the older job is not even read"
+    assert "old.example" not in {i.value for i in samples[0].indicators}
+
+
+def test_an_iocs_answer_of_the_wrong_shape_skips_the_sample() -> None:
+    """An empty set now deletes what D1 holds, so a non-list answer must not read as empty."""
+    with analyzer_client() as analyzer:
+        real = analyzer._get
+
+        def shaped(path: str, params: dict | None = None):
+            if path.endswith("/iocs"):
+                return {"items": []}
+            return real(path, params)
+
+        analyzer._get = shaped  # type: ignore[method-assign]
+        samples = collect_samples(analyzer)
+        failures = list(analyzer.failures)
+
+    assert samples == []
+    assert len(failures) == 2 and all("expected a list" in note for note in failures)
+
+
+def test_the_cursor_counts_feed_rows_and_only_an_empty_page_ends_the_feed() -> None:
+    """A run keeps one job per file, so exported samples can stop short of rows consumed."""
+    with analyzer_client() as analyzer:
+        samples = collect_samples(analyzer, max_samples=1)
+        assert len(samples) == 1 and not analyzer.exhausted, "a capped run did not reach the end"
+        assert analyzer.oldest_consumed == "2026-09-29T08:04:00+00:00"
+    with analyzer_client() as analyzer:
+        collect_samples(analyzer)
+        assert analyzer.exhausted, "the empty second page is the end of the feed"
+        assert analyzer.oldest_consumed == "2026-09-28T08:04:00+00:00"
+
+
+def test_a_feed_page_of_the_wrong_shape_is_an_error_not_the_end() -> None:
+    import pytest
+
+    with analyzer_client() as analyzer:
+        analyzer._get = lambda path, params=None: {"items": None}  # type: ignore[method-assign]
+        with pytest.raises(AnalyzerError, match="expected a list"):
+            collect_samples(analyzer)
+
+
+def test_every_statement_stays_under_the_d1_size_limit() -> None:
+    """200 rows of long values plus the guard used to pass 100,000 bytes."""
+    from soc_news_parser.sample_export import MAX_STATEMENT_BYTES
+
+    samples = [
+        _analysis(f"{n:064x}", "2026-12-01T00:00:00Z", "malicious", "x" * 330 + f"{n}.example")
+        for n in range(200)
+    ] + [_analysis("f" * 64, "2026-12-01T00:00:00Z", "malicious", *(f"{'u' * 4000}{n}.example" for n in range(60)))]
+    sql = render_sql(samples)
+    statements = [s for s in sql.split(";\n") if s.strip()]
+    assert max(len(s.encode("utf-8")) for s in statements) < MAX_STATEMENT_BYTES
+    db = _d1()
+    db.executescript(sql)
+    assert db.execute("SELECT count(*) FROM sample_indicators").fetchone() == (260,)
+
+
+def test_a_transient_failure_is_retried_and_a_real_answer_is_not() -> None:
+    """A six-hour backfill must survive a blip, and must not spin on a 404."""
+    answers = {"/api/jobs/j/iocs": [httpx.ConnectError("reset"), httpx.Response(503), httpx.Response(200, json=[])],
+               "/api/jobs/k/iocs": [httpx.Response(404, json={"detail": "not found"})]}
+    calls: list[str] = []
+    waits: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        answer = answers[request.url.path].pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    with AnalyzerClient("http://analyzer.test", client=httpx.Client(transport=httpx.MockTransport(handler)),
+                        sleep=waits.append) as analyzer:
+        assert analyzer.indicators_of("j") == []
+        try:
+            analyzer.indicators_of("k")
+        except AnalyzerError:
+            pass
+        else:
+            raise AssertionError("a 404 is an answer")
+
+    assert calls.count("/api/jobs/j/iocs") == 3 and calls.count("/api/jobs/k/iocs") == 1
+    assert [w for w in waits if w >= 2.0] == [2.0, 8.0]

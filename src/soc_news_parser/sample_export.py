@@ -1,6 +1,6 @@
 """The sample side of the corpus: values the malware analyser found in a file.
 
-The analyser at malware.nine-security.com holds what this collector cannot: a
+The analyser at threatanalyzer.nine-security.com holds what this collector cannot: a
 file, and what static analysis says about it. Its indicators are read here and
 pushed to the same D1 database the news side uses, so one lookup can answer from
 both -- while saying which side answered, because the two claims differ in
@@ -34,7 +34,12 @@ from .parser import _is_public_address
 from .publicsuffix import registrable_domain
 
 ANALYZER_BASE_URL = "http://127.0.0.1:18080"
-REPORT_URL_TEMPLATE = "https://malware.nine-security.com/s/{sha256}"
+# Waits before the second and third attempt of a read that failed transiently.
+RETRY_BACKOFF_SECONDS = (2.0, 8.0)
+# The analyser's public address. It was malware.nine-security.com until the
+# 2026-10-27 rename; that name no longer resolves, so a link built on it is dead.
+# site_export reads this too, so the website and D1 cannot disagree about it.
+REPORT_URL_TEMPLATE = "https://threatanalyzer.nine-security.com/s/{sha256}"
 
 # Unauthenticated reads are limited to 120 a minute per address. Staying under it
 # rather than at it leaves room for a human using the site from the same host.
@@ -153,6 +158,12 @@ class AnalyzerClient:
         self._sleep = sleep
         self._last_call = 0.0
         self.failures: list[str] = []
+        # Where the last `recent` walk got to, in feed rows rather than exported
+        # samples: a run keeps one job per file, so the samples it exports can
+        # stop short of the rows it consumed. A backfill continues from
+        # `oldest_consumed` and is done only when `exhausted` says the feed ended.
+        self.oldest_consumed: str | None = None
+        self.exhausted = False
 
     def close(self) -> None:
         self.client.close()
@@ -164,34 +175,63 @@ class AnalyzerClient:
         self.close()
 
     def _get(self, path: str, params: dict[str, Any] | None = None) -> Any:
-        if self._interval:
-            waited = time.monotonic() - self._last_call
-            if 0 <= waited < self._interval:
-                self._sleep(self._interval - waited)
-        self._last_call = time.monotonic()
-        try:
-            response = self.client.get(f"{self.base_url}{path}", params=params)
-            response.raise_for_status()
-            return response.json()
-        except (httpx.HTTPError, ValueError) as error:
-            raise AnalyzerError(f"{path}: {error}") from error
+        """One read, retried on what passes on its own: a timeout, a 429, a 5xx.
+
+        A backfill makes tens of thousands of these over hours and stops at the
+        first failure, so a single blip must not end it. A 4xx other than 429 is
+        an answer, not a blip, and fails at once.
+        """
+        for attempt, backoff in enumerate((*RETRY_BACKOFF_SECONDS, None)):
+            if self._interval:
+                waited = time.monotonic() - self._last_call
+                if 0 <= waited < self._interval:
+                    self._sleep(self._interval - waited)
+            self._last_call = time.monotonic()
+            try:
+                response = self.client.get(f"{self.base_url}{path}", params=params)
+                response.raise_for_status()
+                return response.json()
+            except httpx.HTTPStatusError as error:
+                status = error.response.status_code
+                if backoff is None or (status != 429 and status < 500):
+                    raise AnalyzerError(f"{path}: {error}") from error
+            except httpx.TransportError as error:
+                if backoff is None:
+                    raise AnalyzerError(f"{path}: {error}") from error
+            except (httpx.HTTPError, ValueError) as error:
+                raise AnalyzerError(f"{path}: {error}") from error
+            self._sleep(backoff)
+        raise AssertionError("unreachable")  # pragma: no cover
 
     def recent(
-        self, *, stop_at: str | None = None, max_samples: int | None = None
+        self,
+        *,
+        stop_at: str | None = None,
+        max_samples: int | None = None,
+        before: str | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Finished public jobs, newest first, until `stop_at` is reached.
 
         The feed is ordered by `finished_at` descending, so a run stops at the
         last run's high water mark instead of reading the whole corpus again.
+        `before` skips everything that finished after it, which is how a
+        backfill walks the older corpus in bounded chunks.
         """
         seen = 0
         offset = 0
+        self.oldest_consumed = None
+        self.exhausted = False
         while True:
             payload = self._get(
                 "/api/feed/recent", {"limit": self.page_size, "offset": offset}
             )
             items = payload.get("items") if isinstance(payload, dict) else payload
-            if not isinstance(items, list) or not items:
+            # Only a real empty list is the end of the feed; any other shape would
+            # read as "nothing left" and end a backfill early.
+            if not isinstance(items, list):
+                raise AnalyzerError("/api/feed/recent: expected a list of items")
+            if not items:
+                self.exhausted = True
                 return
             for item in items:
                 if not isinstance(item, dict) or not _text(item.get("sha256")):
@@ -199,6 +239,12 @@ class AnalyzerClient:
                 finished = _text(item.get("finished_at")) or _text(item.get("submitted_at"))
                 if stop_at and finished and finished <= stop_at:
                     return
+                # `>`, not `>=`: a sample sharing the previous chunk's oldest stamp is
+                # read again rather than skipped; a re-read changes nothing.
+                if before and (not finished or finished > before):
+                    continue
+                if finished and (self.oldest_consumed is None or finished < self.oldest_consumed):
+                    self.oldest_consumed = finished
                 yield item
                 seen += 1
                 if max_samples is not None and seen >= max_samples:
@@ -216,8 +262,14 @@ class AnalyzerClient:
         return payload if isinstance(payload, dict) else {}
 
     def indicators_of(self, job_id: str) -> list[dict[str, Any]]:
+        # The analyser caps this at 2,000, highest confidence first, with no
+        # offset; D1 mirrors that top set, which is also all it ever held.
         payload = self._get(f"/api/jobs/{job_id}/iocs", {"limit": 2000})
-        return [row for row in payload if isinstance(row, dict)] if isinstance(payload, list) else []
+        # An empty set now replaces what D1 holds, so an answer of the wrong shape
+        # must not read as "this sample has no indicators".
+        if not isinstance(payload, list):
+            raise AnalyzerError(f"/api/jobs/{job_id}/iocs: expected a list")
+        return [row for row in payload if isinstance(row, dict)]
 
     def summary_of(self, job_id: str) -> dict[str, Any]:
         payload = self._get(f"/api/jobs/{job_id}/threat-intel-summary")
@@ -283,6 +335,7 @@ def collect_samples(
     *,
     stop_at: str | None = None,
     max_samples: int | None = None,
+    before: str | None = None,
 ) -> list[SampleAnalysis]:
     """Read new samples and their indicators.
 
@@ -292,11 +345,18 @@ def collect_samples(
     recorded on the client so the caller can report it.
     """
     samples: list[SampleAnalysis] = []
-    for item in client.recent(stop_at=stop_at, max_samples=max_samples):
+    seen: set[str] = set()
+    for item in client.recent(stop_at=stop_at, max_samples=max_samples, before=before):
         sha256 = _text(item.get("sha256"))
         job_id = _text(item.get("job_id"))
         if not sha256 or not job_id:
             continue
+        # The feed has one row per job, newest first, and a file submitted again
+        # gets a new job. The first row is the sample's current analysis; an older
+        # job's set must not be merged into it or replace it.
+        if sha256.lower() in seen:
+            continue
+        seen.add(sha256.lower())
         try:
             rows = client.indicators_of(job_id)
         except AnalyzerError as error:
@@ -372,13 +432,95 @@ SAMPLE_INDICATOR_COLUMNS = (
 BATCH_ROWS = 200
 
 
-def _insert_batches(rows: Sequence[Sequence[Any]], table: str, columns: str) -> list[str]:
+def _newer_in_d1(finished_by_sha: dict[str, str | None], sha256s: Sequence[str]) -> str:
+    """The samples among these that D1 already holds from a later analysis.
+
+    A backfill walks from new to old, and the hourly run may land a new job for
+    a file while the backfill is still behind it; either way an older analysis
+    can arrive after a newer one. Every write below skips these samples, so the
+    newest analysis always wins whatever order the pushes land in. An incoming
+    analysis without a stamp loses to any stored one; a stored row without a
+    stamp is replaced.
+    """
+    pairs = ", ".join(
+        f"({_sql_literal(s)}, {_sql_literal(finished_by_sha.get(s))})" for s in sha256s
+    )
+    return (
+        "(SELECT a.sha256 FROM sample_analysis AS a "
+        f"JOIN (VALUES {pairs}) AS incoming ON a.sha256 = incoming.column1 "
+        "WHERE a.finished_at > incoming.column2 "
+        "OR (incoming.column2 IS NULL AND a.finished_at IS NOT NULL))"
+    )
+
+
+def _guarded_insert_batches(
+    rows: Sequence[Sequence[Any]],
+    table: str,
+    columns: str,
+    finished_by_sha: dict[str, str | None],
+) -> list[str]:
+    """One INSERT per BATCH_ROWS rows, minus the rows of samples D1 holds from a later analysis."""
     lines: list[str] = []
-    for start in range(0, len(rows), BATCH_ROWS):
-        chunk = rows[start : start + BATCH_ROWS]
-        lines.append(f"INSERT OR REPLACE INTO {table} ({columns}) VALUES")
-        lines.append(",\n".join(_row(row) for row in chunk) + ";")
+    for chunk in _sized_chunks(rows):
+        shas = list(dict.fromkeys(str(row[0]) for row in chunk))
+        lines.append(f"INSERT OR REPLACE INTO {table} ({columns}) SELECT * FROM (VALUES")
+        lines.append(",\n".join(_row(row) for row in chunk))
+        lines.append(f") WHERE column1 NOT IN {_newer_in_d1(finished_by_sha, shas)};")
     return lines
+
+
+# D1 rejects a statement over 100,000 bytes. A row runs to about 1 KB (values are
+# capped at MAX_VALUE_CHARS, plus tags) and the guard repeats each sample's sha256
+# and timestamp, so rows are batched by size as well as count, with room left for
+# the guard and the statement around them.
+MAX_STATEMENT_BYTES = 100_000
+_ROW_BUDGET_BYTES = 70_000
+
+
+def _sized_chunks(rows: Sequence[Sequence[Any]]) -> Iterator[Sequence[Sequence[Any]]]:
+    """Up to BATCH_ROWS rows, cut early when their rendered size would pass the budget.
+
+    The guard costs about 100 bytes per distinct sample, so 200 rows add at most
+    20 KB to the 70 KB of rows: under the limit with the column list to spare.
+    """
+    start = 0
+    size = 0
+    for index, row in enumerate(rows):
+        row_bytes = len(_row(row).encode("utf-8")) + 2
+        if index > start and (index - start >= BATCH_ROWS or size + row_bytes > _ROW_BUDGET_BYTES):
+            yield rows[start:index]
+            start, size = index, 0
+        size += row_bytes
+    if start < len(rows):
+        yield rows[start:]
+
+
+def _replace_batches(
+    sha256s: Sequence[str], table: str, finished_by_sha: dict[str, str | None]
+) -> list[str]:
+    """Drop what D1 holds for these samples, so the insert that follows is the whole set.
+
+    The analyser's indicators for a sample can shrink -- its false-positive guards
+    get stricter and its cleanup removes what they now reject. An upsert alone
+    would keep the rejected values in D1 forever. Only samples whose indicators
+    were actually read reach here (`collect_samples` skips one whose read failed),
+    so a failed fetch cannot empty a sample; and a sample D1 holds from a later
+    analysis is left alone (`_newer_in_d1`).
+    """
+    lines: list[str] = []
+    for start in range(0, len(sha256s), BATCH_ROWS):
+        chunk = sha256s[start : start + BATCH_ROWS]
+        lines.append(
+            f"DELETE FROM {table} WHERE sha256 IN ({', '.join(_sql_literal(s) for s in chunk)}) "
+            f"AND sha256 NOT IN {_newer_in_d1(finished_by_sha, chunk)};"
+        )
+    return lines
+
+
+def oldest_of(samples: Sequence[SampleAnalysis]) -> str | None:
+    """The oldest `finished_at` read: where the next backfill chunk starts."""
+    stamps = [s.finished_at for s in samples if s.finished_at]
+    return min(stamps) if stamps else None
 
 
 def high_water_of(samples: Sequence[SampleAnalysis], previous: str | None = None) -> str | None:
@@ -395,13 +537,17 @@ def render_sql(
     exported_at: str | None = None,
     high_water: str | None = None,
     analyzer: str = REPORT_URL_TEMPLATE.split("/s/")[0],
+    write_state: bool = True,
 ) -> str:
     """Statements only, no transaction: D1 runs a file as one batch.
 
-    Every write is an upsert keyed on the sample, so re-running an export that
-    already landed changes nothing. `sample_state` is written last and in the
-    same batch, so the freshness the service reports cannot describe a push that
-    failed.
+    Every write is keyed on the sample, so re-running an export that already
+    landed changes nothing: the analysis row is upserted, and the sample's
+    indicators are replaced as a set (see `_replace_batches`), which is how a
+    value the analyser has since dropped leaves D1. `sample_state` is written
+    last and in the same batch, so the freshness the service reports cannot
+    describe a push that failed. A backfill passes `write_state=False`: it reads
+    older samples, and its high water would drag the hourly run's mark back.
     """
     stamp = exported_at or datetime.now(timezone.utc).isoformat()
     analysis_rows = [
@@ -442,8 +588,18 @@ def render_sql(
         f"-- sample side of the corpus: {len(analysis_rows)} sample(s), "
         f"{len(indicator_rows)} indicator(s); no file contents.",
     ]
-    lines.extend(_insert_batches(analysis_rows, "sample_analysis", SAMPLE_ANALYSIS_COLUMNS))
-    lines.extend(_insert_batches(indicator_rows, "sample_indicators", SAMPLE_INDICATOR_COLUMNS))
+    finished = {s.sha256: s.finished_at for s in samples}
+    lines.extend(
+        _guarded_insert_batches(analysis_rows, "sample_analysis", SAMPLE_ANALYSIS_COLUMNS, finished)
+    )
+    lines.extend(_replace_batches([s.sha256 for s in samples], "sample_indicators", finished))
+    lines.extend(
+        _guarded_insert_batches(
+            indicator_rows, "sample_indicators", SAMPLE_INDICATOR_COLUMNS, finished
+        )
+    )
+    if not write_state:
+        return "\n".join(lines) + "\n"
     lines.append(
         "INSERT OR REPLACE INTO sample_state "
         "(id, exported_at, high_water, added_samples, added_indicators, analyzer) VALUES"

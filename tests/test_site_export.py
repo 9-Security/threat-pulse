@@ -76,7 +76,9 @@ def test_news_sample_and_feed_sides_merge_into_one_entry():
     assert item["samples"]["count"] == 2
     assert item["samples"]["latest_analysis"] == "2026-10-02"
     assert item["samples"]["integrations"] == ["config_extractor", "strings"]
-    assert item["samples"]["example_url"].endswith("/s/" + "a" * 64)
+    assert item["samples"]["example_url"] == (
+        "https://threatanalyzer.nine-security.com/s/" + "a" * 64
+    ), "the analyser was renamed; the old host no longer resolves"
     assert item["feeds"] == [{"source": "threatfox", "threat_type": "botnet_cc", "malware": "AgentTesla"}]
     assert document["counts"] == {"news": 1, "sample": 1, "feed": 1}
 
